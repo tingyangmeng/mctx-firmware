@@ -1,0 +1,230 @@
+diff --git a/radio/src/bootloader/boot.h b/radio/src/bootloader/boot.h
+index 8918956..7a09c3c 100644
+--- a/radio/src/bootloader/boot.h
++++ b/radio/src/bootloader/boot.h
+@@ -35,9 +35,9 @@
+   #endif
+ #else
+   #if defined(VERSION_TAG)
+-    #define BOOTLOADER_TITLE               " EdgeTX Bootloader - " VERSION_TAG
++    #define BOOTLOADER_TITLE               "MCTX Bootloader (EdgeTX " VERSION_TAG ")"
+   #else
+-    #define BOOTLOADER_TITLE               " EdgeTX Bootloader - " VERSION_PREFIX VERSION VERSION_SUFFIX
++    #define BOOTLOADER_TITLE               "MCTX Bootloader (EdgeTX " VERSION ")"
+   #endif
+ #endif
+ 
+diff --git a/radio/src/bootloader/boot_uf2.cpp b/radio/src/bootloader/boot_uf2.cpp
+index a566fa5..657d136 100644
+--- a/radio/src/bootloader/boot_uf2.cpp
++++ b/radio/src/bootloader/boot_uf2.cpp
+@@ -65,6 +65,12 @@ void bootloaderUF2()
+ 
+   uint32_t next_frame = time_get_ms();
+ 
++  // MCTX: every block is there, but the computer may still be sending the last ones again (or late): the erase map is
++  // forgotten only once that is over, or such a block would erase a sector that is already written
++  constexpr uint32_t SETTLE_MS = 2000;
++  bool complete = false;
++  uint32_t complete_ms = 0;
++
+   for (;;) {
+ 
+     if (time_get_ms() - next_frame >= FRAME_INTERVAL_MS) {
+@@ -128,7 +134,13 @@ void bootloaderUF2()
+           state = ST_USB;
+         } else {
+           uint32_t progress = (wr_st->num_written * 100) / wr_st->num_blocks;
+-          if (wr_st->num_written == wr_st->num_blocks) {
++          if (wr_st->num_written != wr_st->num_blocks) {
++            complete = false;
++          } else if (!complete) {
++            complete = true;
++            complete_ms = time_get_ms();
++          } else if (time_get_ms() - complete_ms >= SETTLE_MS) {
++            complete = false;
+             state = ST_FLASH_DONE;
+             uf2_fat_reset_state();
+           }
+diff --git a/radio/src/drivers/uf2_ghostfat.cpp b/radio/src/drivers/uf2_ghostfat.cpp
+index 912ffb4..080a162 100644
+--- a/radio/src/drivers/uf2_ghostfat.cpp
++++ b/radio/src/drivers/uf2_ghostfat.cpp
+@@ -81,7 +81,8 @@ struct TextFile {
+ };
+ 
+ #define NUM_FAT_BLOCKS UF2_NUM_BLOCKS
+-#define UF2_VOLUME_LABEL {'E', 'D', 'G', 'E', 'T', 'X', '_', 'U', 'F', '2', ' ' }
++// MCTX: the drive's label (11 characters, space padded); MCTX's tools/flash_uf2.sh also finds MCLINK_UF2, EDGETX_UF2
++#define UF2_VOLUME_LABEL {'M', 'C', 'T', 'X', '_', 'U', 'F', '2', ' ', ' ', ' ' }
+ #define UF2_INDEX_URL "https://edgetx.org"
+ 
+ #define STR0(x) #x
+@@ -143,7 +144,7 @@ struct TextFile {
+ #include "stamp.h"
+ 
+ const char infoUf2File[] =
+-    "UF2 Bootloader " VERSION "\r\n"
++    "MCTX UF2 Bootloader (EdgeTX " VERSION ")\r\n"
+     "Board-ID: " FLAVOUR "\r\n"
+     "Date: " DATE "\r\n";
+ 
+@@ -451,26 +452,33 @@ int uf2_fat_write_block(uint32_t block_no, uint8_t *data)
+         // block doesn't seem valid; we still want to count these blocks
+         // to reset properly
+     } else {
+-        uint32_t wr_block = bl->blockNo;
+-        if (REBOOT_BLOCK && (wr_block >= BOOTLOADER_SIZE / 256)) wr_block--;
+-
+-        uint32_t erase_sector = wr_block / (UF2_ERASE_BLOCK_SIZE / 256);
++        // MCTX: the host may write the file's blocks in any order (page cache write-back does).  The erase map goes by
++        // the address, not by the block number, and a flash sector is erased from its start, whichever of its blocks
++        // comes first: before, such a block was refused (QSPI) or the map was marked from the wrong place.
++        uint32_t addr = bl->targetAddr;
++        uint32_t erase_sector;
++        if (REBOOT_BLOCK && addr < FIRMWARE_ADDRESS) {
++            erase_sector = (addr - BOOTLOADER_ADDRESS) / UF2_ERASE_BLOCK_SIZE;
++        } else {
++            erase_sector = (addr - FIRMWARE_ADDRESS + (REBOOT_BLOCK ? BOOTLOADER_SIZE : 0)) / UF2_ERASE_BLOCK_SIZE;
++        }
+         uint32_t mask = 1 << (erase_sector & 0x1F);
+         uint32_t pos = erase_sector >> 5;
+ 
+-        uint32_t addr = bl->targetAddr;
+-        if (wr_st && !(_erased_mask[pos] & mask)) {
++        if (wr_st && flashFindDriver(addr) && !(_erased_mask[pos] & mask)) {
+             TRACE_DEBUG("[UF2] erase 0x%08x\n", bl->targetAddr);
+ 
+             auto drv = flashFindDriver(addr);
+             if (drv) {
+-                if (drv->erase_sector(addr) < 0) return -1;
+-
+-                // mark additional erased sectors
+                 uint32_t sector = drv->get_sector(addr);
+                 uint32_t sect_len = drv->get_sector_size(sector);
+                 uint32_t media_len = flashGetSize(addr);
+                 if (media_len < sect_len) sect_len = media_len;
++                uint32_t offset = addr & (sect_len - 1);
++                if (drv->erase_sector(addr - offset) < 0) return -1;
++
++                // mark the whole erased sector
++                erase_sector -= offset / UF2_ERASE_BLOCK_SIZE;
+                 uint32_t erased_sectors = sect_len / UF2_ERASE_BLOCK_SIZE;
+ 
+                 while (erased_sectors-- != 0) {
+diff --git a/radio/src/gui/colorlcd/boot_menu.cpp b/radio/src/gui/colorlcd/boot_menu.cpp
+index 00ba0b5..338e782 100644
+--- a/radio/src/gui/colorlcd/boot_menu.cpp
++++ b/radio/src/gui/colorlcd/boot_menu.cpp
+@@ -37,6 +37,7 @@
+ #define BL_BACKGROUND COLOR_BLACK
+ #define BL_FOREGROUND COLOR_WHITE
+ #define BL_SELECTED   COLOR2FLAGS(RGB(11, 65, 244)) // deep blue
++#define BL_BRAND      COLOR2FLAGS(RGB(10, 132, 255)) // MCTX: the "MC" of the title (the firmware's accent color)
+ 
+ static constexpr coord_t LINE_H = 2;
+ 
+@@ -74,7 +75,10 @@ void blExit(void)
+ 
+ static void bootloaderDrawTitle(const char* text)
+ {
+-  lcd.drawText(LCD_W / 2, TITLE_Y1, text, CENTERED | BL_FOREGROUND);
++  // MCTX: "MC" in the brand color, the rest after it; centered as one line
++  coord_t x = (LCD_W - getTextWidth(text)) / 2;
++  x = lcd.drawSizedText(x, TITLE_Y1, text, 2, BL_BRAND);
++  lcd.drawText(x, TITLE_Y1, text + 2, BL_FOREGROUND);
+   lcd.drawSolidFilledRect(PAD_LARGE, TITLE_Y2, LCD_W - PAD_LARGE * 2, LINE_H, BL_FOREGROUND);
+ }
+ 
+diff --git a/radio/src/targets/common/arm/stm32/usbd_storage_msd.cpp b/radio/src/targets/common/arm/stm32/usbd_storage_msd.cpp
+index 2cc379b..a940f7c 100644
+--- a/radio/src/targets/common/arm/stm32/usbd_storage_msd.cpp
++++ b/radio/src/targets/common/arm/stm32/usbd_storage_msd.cpp
+@@ -250,8 +250,9 @@ int8_t STORAGE_Write(uint8_t lun, uint8_t *buf, uint32_t blk_addr, uint16_t blk_
+ 
+ #if USE_UF2_DRIVE
+   if (lun == STORAGE_UF2_LUN) {
+-    int wr_ret;
+-    while ((blk_len--) && (wr_ret = uf2_fat_write_block(blk_addr, buf)) > 0) {
++    // MCTX: a sector that is no UF2 block (a small file the computer adds) does not drop the UF2 blocks behind it
++    while (blk_len--) {
++      uf2_fat_write_block(blk_addr, buf);
+       blk_addr += 512;
+       buf += 512;
+     }
+diff --git a/radio/src/translations/bl_translations.h b/radio/src/translations/bl_translations.h
+index 3402ff9..7e069c1 100644
+--- a/radio/src/translations/bl_translations.h
++++ b/radio/src/translations/bl_translations.h
+@@ -94,7 +94,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "DFU rezim"
+     #define TR_BL_PLUG_USB                "Pripojit USB kabel"
+-    #define TR_BL_COPY_UF2                "Kopirovat firmware.uf2 na EDGETX_UF2 uloziste"
++    #define TR_BL_COPY_UF2                "Kopirovat firmware.uf2 na MCTX_UF2 uloziste"
+     #define TR_BL_NO_VERSION              "Zadna verze"
+ 
+ #elif defined(TRANSLATIONS_DA)
+@@ -143,7 +143,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "DFU tilstand"
+     #define TR_BL_PLUG_USB                "Forbind USB kabel"
+-    #define TR_BL_COPY_UF2                "Kopier firmware.uf2 til EDGETX_UF2 drev"
++    #define TR_BL_COPY_UF2                "Kopier firmware.uf2 til MCTX_UF2 drev"
+     #define TR_BL_NO_VERSION              "Ingen version"
+ 
+ #elif defined(TRANSLATIONS_DE)
+@@ -193,7 +193,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "DFU Modus"
+     #define TR_BL_PLUG_USB                "USB-Kabel einstecken"
+-    #define TR_BL_COPY_UF2                "Kopiere firmware.uf2 nach EDGETX_UF2"
++    #define TR_BL_COPY_UF2                "Kopiere firmware.uf2 nach MCTX_UF2"
+     #define TR_BL_NO_VERSION              "Keine Version"
+ 
+ #elif defined(TRANSLATIONS_FR)
+@@ -242,7 +242,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "Mode DFU"
+     #define TR_BL_PLUG_USB                "Inserer cable USB"
+-    #define TR_BL_COPY_UF2                "Copier firmware.uf2 vers disque EDGETX_UF2"
++    #define TR_BL_COPY_UF2                "Copier firmware.uf2 vers disque MCTX_UF2"
+     #define TR_BL_NO_VERSION              "Pas de version"
+ 
+ #elif defined(TRANSLATIONS_IT)
+@@ -291,7 +291,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "Modo DFU"
+     #define TR_BL_PLUG_USB                "Inserisci connettore USB"
+-    #define TR_BL_COPY_UF2                "Copia firmware.uf2 sul disco EDGETX_UF2"
++    #define TR_BL_COPY_UF2                "Copia firmware.uf2 sul disco MCTX_UF2"
+     #define TR_BL_NO_VERSION              "Nessuna versione"
+ 
+ #elif defined(TRANSLATIONS_PL)
+@@ -340,7 +340,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "Tryb DFU"
+     #define TR_BL_PLUG_USB                "Podlacz kabel USB"
+-    #define TR_BL_COPY_UF2                "Skopiuj firmware.uf2 na dysk EDGETX_UF2"
++    #define TR_BL_COPY_UF2                "Skopiuj firmware.uf2 na dysk MCTX_UF2"
+     #define TR_BL_NO_VERSION              "Brak wersji"
+ 
+ #elif defined(TRANSLATIONS_SE)
+@@ -389,7 +389,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "DFU-laege"
+     #define TR_BL_PLUG_USB                "Plugga in USB-kabeln"
+-    #define TR_BL_COPY_UF2                "Kopiera firmware.uf2 till enhet EDGETX_UF2"
++    #define TR_BL_COPY_UF2                "Kopiera firmware.uf2 till enhet MCTX_UF2"
+     #define TR_BL_NO_VERSION              "Ingen version"
+ 
+ #else  // EN
+@@ -438,7 +438,7 @@
+     // Bootloader UF2 specific - ASCII characters only
+     #define TR_BL_DFU_MODE                "DFU mode"
+     #define TR_BL_PLUG_USB                "Plug USB cable"
+-    #define TR_BL_COPY_UF2                "Copy firmware.uf2 to EDGETX_UF2 drive"
++    #define TR_BL_COPY_UF2                "Copy firmware.uf2 to MCTX_UF2 drive"
+     #define TR_BL_NO_VERSION              "No version"
+ 
+ #endif
